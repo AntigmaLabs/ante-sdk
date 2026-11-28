@@ -3,7 +3,7 @@ import type {
   ApprovalRequest,
   AmbientKind,
   ContextBreakdown,
-  InfoBlock,
+  Notice,
   McpServerInfo,
   McpToolInfo,
   ModelSpec,
@@ -129,9 +129,38 @@ export const extractText = (value: unknown): string => {
   return "";
 };
 
+/**
+ * Reads a protocol `Notice`: an object with a `headline` and optional
+ * `kind`/`details`, or the bare string older daemons sent.
+ */
+export const extractNotice = (value: unknown): Notice | null => {
+  if (typeof value === "string") {
+    return value.trim() ? { headline: value.trim(), details: [] } : null;
+  }
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  if (typeof record.headline !== "string") return null;
+  const details = Array.isArray(record.details)
+    ? record.details.filter((detail): detail is string => typeof detail === "string" && detail.trim() !== "")
+    : [];
+  const kind = typeof record.kind === "string" && record.kind.trim() ? record.kind.trim() : undefined;
+  return { ...(kind ? { kind } : {}), headline: record.headline.trim(), details };
+};
+
+/** One-line headline, followed by its details, as the SDK reports errors. */
+export const formatNotice = (notice: Notice): string => {
+  const details = notice.details.join("\n");
+  if (!notice.headline) return details;
+  return details ? `${notice.headline}: ${details}` : notice.headline;
+};
+
 export const extractErrorMessage = (value: unknown): string => {
   if (typeof value === "string" && value.trim()) {
     return value.trim();
+  }
+  const notice = extractNotice(value);
+  if (notice && formatNotice(notice)) {
+    return formatNotice(notice);
   }
   if (value && typeof value === "object") {
     const record = value as Record<string, unknown>;
@@ -217,6 +246,10 @@ export const extractUsage = (value: unknown): Usage => {
 };
 
 export const extractInfoMessage = (value: unknown): string | undefined => {
+  const notice = extractNotice(value);
+  if (notice && formatNotice(notice)) {
+    return formatNotice(notice);
+  }
   const text = extractText(value).trim();
   if (text) {
     return text;
@@ -292,17 +325,6 @@ export const extractShellOutput = (value: unknown): { command: string; stdout: s
     stderr: record.stderr,
     exitCode: typeof record.exit_code === "number" ? record.exit_code : undefined,
   };
-};
-
-export const extractInfoBlock = (value: unknown, phase: "start" | "append"): InfoBlock | null => {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
-  const record = value as Record<string, unknown>;
-  const id = typeof record.id === "string" ? record.id : "";
-  if (!id) return null;
-  if (phase === "start") {
-    return typeof record.header === "string" ? { id, header: record.header, loading: record.loading === true } : null;
-  }
-  return typeof record.detail === "string" ? { id, detail: record.detail } : null;
 };
 
 export const extractContextBreakdown = (value: unknown): ContextBreakdown | null => {
@@ -859,4 +881,10 @@ export const extractSessionForkedFrom = (value: unknown): string | undefined => 
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
   const forkedFrom = (value as Record<string, unknown>).forked_from;
   return typeof forkedFrom === "string" && forkedFrom.trim() ? forkedFrom : undefined;
+};
+
+export const extractSessionRolledFrom = (value: unknown): string | undefined => {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const rolledFrom = (value as Record<string, unknown>).rolled_from;
+  return typeof rolledFrom === "string" && rolledFrom.trim() ? rolledFrom : undefined;
 };

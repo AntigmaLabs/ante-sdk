@@ -119,10 +119,11 @@ The SDK emits typed `SDKMessage` objects. Common messages include:
 - `result/success`, `result/error`, or `result/cancelled` when a turn completes. `result/error` carries `errorKind` when the daemon classifies the failure (e.g. `"oauth"` when a sign-in is required).
 - `usage` for model usage metadata.
 - `question` for a structured `TurnPause/Question`, answered with `respondToQuestion()`.
-- `shell_output`, `tool_update`, `info_block`, `context`, and `ambient` for their corresponding daemon events.
+- `shell_output`, `tool_update`, `context`, and `ambient` for their corresponding daemon events.
 - `session_end` with the daemon's reason and final usage accounting.
 - `session_rewound` and `session_forked`, answering `rewindSession()` and `forkSession()`.
-- `system/diagnostic` for stderr/stdout diagnostics.
+- `system/diagnostic` for stderr/stdout diagnostics and daemon `Info` notices; a notice also carries its structured `notice` (`kind?`, `headline`, `details`).
+- `error` for a daemon `Error` that does not fail the active turn or a session start/resume — a refused `rewindSession()`, a failed MCP server — with its `notice` and, when known, the `operationId` it answers. An `Error` answering the active input or a pending start/resume still ends it with `result/error`.
 - `extensions` for skills, sub-agents, and MCP servers (with their discovered tools) as the daemon refreshes them — fired once right after session start and again once MCP warm-up completes in the background.
 
 ## Model Effort and Live Updates
@@ -153,9 +154,25 @@ client.updateSession({ model: "gpt-5.4", effort: "medium", permissionMode: "acce
 client.updateSession({ provider: "openai-subscription", credential: "oauth:openai/work" });
 ```
 
-`StartSession` has no credential field, so pin an account with `updateSession({ credential })` after `startSession()` resolves and before the first input. The daemon refuses a credential outside the provider's pool or a change while a turn runs, reported as `result/error`.
+Since ante 0.4.0 a session can pin its credential from the first request with `Options.credential`; the daemon refuses the start when the reference is outside the provider's pool or unavailable.
 
-For protocol-level host integrations, `AnteClient` exposes `sendShellInput`, `sendSlashCommand`, `registerLocalProvider`, `restoreLocalProvider`, `requestContextReport`, `rewindSession`, `forkSession`, goal controls, ambient requests, and `compact`; `Query` provides corresponding convenience methods while its event iterator remains single-turn. `allowedTools` replaces the default toolset (including `[]` for no tools), whereas `includeTools` adds to defaults. Session options also include skill include/exclude lists, `saveSession`, `unattended`, and `title`.
+```ts
+// Resume with this host's tool filters, permission mode, and credential (ante 0.4.0+);
+// absent fields use the daemon's current settings.
+await client.resumeSession(sessionId, {
+  permissionMode: "acceptEdits",
+  excludeTools: ["Agent"],
+  credential: "oauth:anthropic/work",
+});
+
+// Continue the running conversation in a fresh session from a handoff (ante 0.4.0+).
+// `system/init` of the new session reports `rolledFrom`.
+await client.startSession({ rollover: { instructions: "keep the open bugs" } });
+```
+
+`query({ options: { resume } })` forwards `allowedTools`, `includeTools`, `disallowedTools`, `credential`, and an explicitly set `permissionMode` on the resume.
+
+For protocol-level host integrations, `AnteClient` exposes `sendShellInput`, `sendSlashCommand`, `requestContextReport`, `rewindSession`, `forkSession`, goal controls, ambient requests, and `compact`; `Query` provides corresponding convenience methods while its event iterator remains single-turn. `allowedTools` replaces the default toolset (including `[]` for no tools), whereas `includeTools` adds to defaults. Session options also include skill include/exclude lists, `saveSession`, `unattended`, `title`, and `credential`.
 
 `Options.permissionMode` keeps its existing six-value vocabulary (`default` / `acceptEdits` / `bypassPermissions` / `plan` / `dontAsk` / `auto`) for backward compatibility with existing callers, but only three of those have a native Ante equivalent: `bypassPermissions` → `yolo`, `acceptEdits`/`auto` → `auto`, everything else → `strict` (always ask).
 

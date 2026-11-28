@@ -315,8 +315,6 @@ test("serializes every remaining daemon operation", async () => {
     { Answered: [{ selected: ["yes"], note: "continue" }] },
   );
   client.sendSlashCommand("clear", "--soft");
-  client.registerLocalProvider(4312, { id: "local-model", support_vision: true });
-  client.restoreLocalProvider();
   client.requestContextReport();
   client.setGoal({ Set: "finish tests" });
   client.requestAmbientPhrase("draft", 7);
@@ -333,8 +331,6 @@ test("serializes every remaining daemon operation", async () => {
       },
     },
     { SlashCommand: { name: "clear", args: "--soft" } },
-    { RegisterLocalProvider: { port: 4312, model: { id: "local-model", support_vision: true } } },
-    "RestoreLocalProvider",
     "ContextReport",
     { Goal: { Set: "finish tests" } },
     { AmbientPhrase: { draft: "draft", req_id: 7 } },
@@ -346,7 +342,6 @@ test("rejects values outside the daemon's integer wire ranges", () => {
   const transport = new FakeTransport();
   const client = new AnteProtocolClient({}, (_options: ResolvedOptions) => transport);
 
-  assert.throws(() => client.registerLocalProvider(65_536), /port must be an integer/);
   assert.throws(() => client.requestAmbientPhrase("draft", -1), /requestId must be an integer/);
   assert.throws(
     () => client.requestAmbientSuggestion("user", "agent", Number.MAX_SAFE_INTEGER + 1),
@@ -367,8 +362,8 @@ test("emits every newly covered structured protocol event", async () => {
 
   transport.emit({ UserInput: "replayed prompt" });
   transport.emit({ ShellOutput: { command: "pwd", stdout: "/tmp", stderr: "", exit_code: 0 } });
-  transport.emit({ InfoBlockStart: { id: "info_1", header: "Loading", loading: true } });
-  transport.emit({ InfoBlockAppend: { id: "info_1", detail: "Done" } });
+  transport.emit({ Info: { kind: "mcp_ready", headline: "MCP: 1 of 1 servers connected", details: ["probe"] } });
+  transport.emit({ Info: "settings reloaded" });
   transport.emit({
     TurnPause: {
       turn_id: "turn_1",
@@ -401,6 +396,22 @@ test("emits every newly covered structured protocol event", async () => {
   assert.deepEqual(messages[1], {
     type: "shell_output",
     output: { command: "pwd", stdout: "/tmp", stderr: "", exitCode: 0 },
+    session_id: undefined,
+  });
+  assert.deepEqual(messages[2], {
+    type: "system",
+    subtype: "diagnostic",
+    stream: "system",
+    text: "MCP: 1 of 1 servers connected: probe",
+    notice: { kind: "mcp_ready", headline: "MCP: 1 of 1 servers connected", details: ["probe"] },
+    session_id: undefined,
+  });
+  assert.deepEqual(messages[3], {
+    type: "system",
+    subtype: "diagnostic",
+    stream: "system",
+    text: "settings reloaded",
+    notice: { headline: "settings reloaded", details: [] },
     session_id: undefined,
   });
   assert.equal(messages[4]?.type, "question");
@@ -800,4 +811,114 @@ test("a failed turn reports its error kind", async () => {
     errorKind: "oauth",
     session_id: undefined,
   });
+});
+
+test("resumeSession carries ante 0.4.0 per-resume overrides", () => {
+  const transport = new FakeTransport();
+  const client = new AnteProtocolClient({}, (_options: ResolvedOptions) => transport);
+
+  client.resumeSession("ses_1", {
+    unattended: true,
+    tools: [],
+    includeTools: ["Bash"],
+    excludeTools: ["Agent"],
+    credential: " oauth:anthropic/work ",
+    permissionMode: "bypassPermissions",
+  }).catch(() => {});
+  void client.resumeSession("ses_2").catch(() => {});
+
+  const operations = transport.sent.map((line) => (JSON.parse(line) as { op: unknown }).op);
+  assert.deepEqual(operations, [
+    {
+      ResumeSession: {
+        session_id: "ses_1",
+        unattended: true,
+        tools: [],
+        include_tools: ["Bash"],
+        exclude_tools: ["Agent"],
+        credential: "oauth:anthropic/work",
+        permission_mode: "yolo",
+      },
+    },
+    { ResumeSession: { session_id: "ses_2" } },
+  ]);
+});
+
+test("startSession pins a credential and asks for a rollover", async () => {
+  const transport = new FakeTransport();
+  const client = new AnteProtocolClient(
+    { model: "model", provider: "anthropic", credential: "oauth:anthropic/work" },
+    (_options: ResolvedOptions) => transport,
+  );
+  const messages: SDKMessage[] = [];
+  client.setMessageHandler((message) => messages.push(message));
+  await client.connect();
+
+  const started = client.startSession({ rollover: { instructions: "keep the open bugs" } });
+  const sent = JSON.parse(transport.sent[0] ?? "{}") as { id: string; op: { StartSession: Record<string, unknown> } };
+  assert.equal(sent.op.StartSession.credential, "oauth:anthropic/work");
+  assert.deepEqual(sent.op.StartSession.rollover, { instructions: "keep the open bugs" });
+  transport.emit(
+    { SessionStart: { session_id: "ses_new", rolled_from: "ses_old", model: { id: "model" }, provider: { id: "anthropic" } } },
+    sent.id,
+  );
+  assert.equal(await started, "ses_new");
+  assert.equal(messages[0]?.type === "system" && messages[0].subtype === "init" ? messages[0].rolledFrom : null, "ses_old");
+
+  void client.startSession();
+  const plain = JSON.parse(transport.sent[1] ?? "{}") as { op: { StartSession: Record<string, unknown> } };
+  assert.equal("rollover" in plain.op.StartSession && plain.op.StartSession.rollover !== undefined, false);
+});
+
+test("a refused rollover rejects the start without ending the session", async () => {
+  const transport = new FakeTransport();
+  const client = new AnteProtocolClient({}, (_options: ResolvedOptions) => transport);
+  await client.connect();
+
+  const started = client.startSession({ rollover: {} });
+  const sent = JSON.parse(transport.sent[0] ?? "{}") as { id: string };
+  transport.emit({ Error: { headline: "Cannot roll over: the conversation is empty", details: [] } }, sent.id);
+  await assert.rejects(started, /Cannot roll over: the conversation is empty/);
+});
+
+test("an Error answering another op does not end the active turn", async () => {
+  const transport = new FakeTransport();
+  const client = new AnteProtocolClient({}, (_options: ResolvedOptions) => transport);
+  const messages: SDKMessage[] = [];
+  const done: unknown[] = [];
+  client.setMessageHandler((message) => messages.push(message));
+  client.setDoneHandler((result) => done.push(result));
+  await client.connect();
+
+  const inputId = client.sendUserInput("hello");
+  const rewindId = client.rewindSession("op_old");
+  transport.emit({ Error: { headline: "Cannot rewind while a turn runs", details: [] } }, rewindId);
+  transport.emit({ Error: { kind: "mcp_failed", headline: "MCP: 0 of 1 servers connected", details: ["probe: not found"] } });
+
+  assert.deepEqual(messages, [
+    {
+      type: "error",
+      error: "Cannot rewind while a turn runs",
+      notice: { headline: "Cannot rewind while a turn runs", details: [] },
+      operationId: rewindId,
+      session_id: undefined,
+    },
+    {
+      type: "error",
+      error: "MCP: 0 of 1 servers connected: probe: not found",
+      notice: { kind: "mcp_failed", headline: "MCP: 0 of 1 servers connected", details: ["probe: not found"] },
+      session_id: undefined,
+    },
+  ]);
+  assert.deepEqual(done, []);
+
+  transport.emit({ Error: { kind: "rate_limited", headline: "rate limited", details: ["HTTP 429"] } }, inputId);
+  assert.deepEqual(messages[2], {
+    type: "result",
+    subtype: "error",
+    error: "rate limited: HTTP 429",
+    errorKind: "rate_limited",
+    session_id: undefined,
+  });
+  assert.deepEqual(done, [{ status: "failed", error: "rate limited: HTTP 429" }]);
 });

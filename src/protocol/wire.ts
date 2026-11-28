@@ -15,7 +15,7 @@ export interface AnteEventEnvelope {
 }
 
 // Field names follow the daemon's `SessionOverrides` struct
-// (crates/protocol-shape in ante-preview; docs.antigma.ai/reference/protocol-reference).
+// (`SessionRequest` in the ante-protocol-shape crate; docs.antigma.ai/reference/protocol-reference).
 // The daemon ignores unknown fields rather than rejecting them, so a wrong
 // name here fails silently — verify against a live daemon when changing.
 //
@@ -42,6 +42,8 @@ export type StartSessionPayload = {
   save_session?: boolean;
   unattended?: boolean;
   title?: string;
+  credential?: string;
+  rollover?: { instructions?: string };
 } & Record<string, unknown>;
 
 export type AnteOperation =
@@ -52,6 +54,11 @@ export type AnteOperation =
       ResumeSession: {
         session_id: string;
         unattended?: boolean;
+        tools?: string[];
+        include_tools?: string[];
+        exclude_tools?: string[];
+        credential?: string;
+        permission_mode?: AntePermissionMode;
       };
     }
   | {
@@ -85,13 +92,6 @@ export type AnteOperation =
         args: string;
       };
     }
-  | {
-      RegisterLocalProvider: {
-        port: number;
-        model?: ProtocolModelSpec;
-      };
-    }
-  | "RestoreLocalProvider"
   | {
       // Struct variant since ante v0.preview.90 — a bare `"Compact"` string
       // is rejected by daemons at or after that release.

@@ -2,7 +2,6 @@ import { createAnteClient, type AnteClient } from "./session/client.js";
 import type {
   Options,
   PermissionMode,
-  ProtocolModelSpec,
   Query,
   QuestionReply,
   QuestionRequest,
@@ -115,14 +114,6 @@ class AnteQuery implements Query {
     this.client.sendSlashCommand(name, args);
   }
 
-  async registerLocalProvider(port: number, model?: ProtocolModelSpec): Promise<void> {
-    this.client.registerLocalProvider(port, model);
-  }
-
-  async restoreLocalProvider(): Promise<void> {
-    this.client.restoreLocalProvider();
-  }
-
   async requestContextReport(): Promise<void> {
     this.client.requestContextReport();
   }
@@ -181,7 +172,14 @@ class AnteQuery implements Query {
     try {
       await this.client.connect();
       if (options.resume?.trim()) {
-        await this.client.resumeSession(options.resume.trim(), { unattended: options.unattended });
+        await this.client.resumeSession(options.resume.trim(), {
+          unattended: options.unattended,
+          tools: options.allowedTools,
+          includeTools: options.includeTools,
+          excludeTools: options.disallowedTools,
+          credential: options.credential,
+          permissionMode: options.permissionMode,
+        });
       } else {
         await this.client.startSession();
       }
