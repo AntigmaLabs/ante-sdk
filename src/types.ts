@@ -75,17 +75,17 @@ export type GoalCommand = { Set: string } | "Clear" | "Status";
 
 export type AmbientKind = "ThinkingPhrase" | "PromptSuggestion";
 
-/** Wire-shaped model description accepted by `RegisterLocalProvider`. */
+/** Wire-shaped model description accepted by `UpdateSession`. */
 export interface ProtocolModelSpec {
   id: string;
   display_name?: string;
   description?: string;
   temperature?: number;
-  top_p?: number;
-  top_k?: number;
   max_tokens?: number;
   stop_sequences?: string[];
   context_limit?: number;
+  /** Occupancy in tokens at which auto-compact starts. Since ante 0.4.0. */
+  compact_at?: number;
   effort?: ReasoningEffort;
   supported_efforts?: ReasoningEffort[];
   support_vision?: boolean;
@@ -111,11 +111,16 @@ export interface ShellOutput {
   exitCode?: number;
 }
 
-export interface InfoBlock {
-  id: string;
-  header?: string;
-  loading?: boolean;
-  detail?: string;
+/**
+ * Something the daemon reports outside the conversation (`Notice` in
+ * protocol-shape, carried by `Info` and `Error` since ante 0.4.0): one
+ * headline with any child detail lines.
+ */
+export interface Notice {
+  /** Stable machine-readable name, e.g. `"oauth"` or `"mcp_failed"`. */
+  kind?: string;
+  headline: string;
+  details: string[];
 }
 
 export interface ToolCall {
@@ -225,6 +230,8 @@ export type SDKMessage =
       providerSpec?: ProviderSpec;
       title?: string;
       forkedFrom?: string;
+      /** The session this one continues after a rollover. Since ante 0.4.0. */
+      rolledFrom?: string;
     }
   | {
       type: "assistant";
@@ -251,7 +258,6 @@ export type SDKMessage =
     }
   | { type: "shell_output"; output: ShellOutput; session_id?: string }
   | { type: "tool_update"; toolUseId: string; seq: number; message: string; session_id?: string }
-  | { type: "info_block"; phase: "start" | "append"; block: InfoBlock; session_id?: string }
   | { type: "context"; context: ContextBreakdown; session_id?: string }
   | { type: "ambient"; kind: AmbientKind; requestId: number; text: string; session_id?: string }
   | {
@@ -266,6 +272,8 @@ export type SDKMessage =
       subtype: "diagnostic";
       stream: "stdout" | "stderr" | "system";
       text: string;
+      /** The structured `Info` notice behind `text`, for `stream: "system"`. */
+      notice?: Notice;
       session_id?: string;
     }
   | {
@@ -275,6 +283,18 @@ export type SDKMessage =
       error?: string;
       /** `TurnEndStatus::Error.kind`, e.g. `"oauth"` when a sign-in is required. */
       errorKind?: string;
+      session_id?: string;
+    }
+  | {
+      /**
+       * A daemon `Error` that does not end the active turn or a session
+       * transition, e.g. a refused `RewindSession` or a failed MCP server.
+       * `operationId` is the op it answers, when the daemon names one.
+       */
+      type: "error";
+      error: string;
+      notice: Notice;
+      operationId?: string;
       session_id?: string;
     }
   | { type: "session_rewound"; to: string; session_id?: string }
@@ -346,6 +366,13 @@ export interface Options {
   unattended?: boolean;
   /** Initial session title. */
   title?: string;
+  /**
+   * Pin a qualified credential reference (`oauth:openai/work`) on the
+   * session's provider from its first request. The daemon refuses one outside
+   * the provider's credential pool or one that is unavailable. Since ante
+   * 0.4.0.
+   */
+  credential?: string;
   pathToAnteExecutable?: string;
   permissionMode?: PermissionMode;
   provider?: string;
@@ -399,8 +426,6 @@ export interface Query extends AsyncGenerator<SDKMessage, void> {
   shellInput(input: string): Promise<void>;
   respondToQuestion(question: QuestionRequest, reply: QuestionReply): Promise<void>;
   slashCommand(name: string, args?: string): Promise<void>;
-  registerLocalProvider(port: number, model?: ProtocolModelSpec): Promise<void>;
-  restoreLocalProvider(): Promise<void>;
   requestContextReport(): Promise<void>;
   setGoal(condition: string): Promise<void>;
   clearGoal(): Promise<void>;
@@ -411,4 +436,34 @@ export interface Query extends AsyncGenerator<SDKMessage, void> {
   setModel(model?: string): Promise<void>;
   streamInput(stream: AsyncIterable<SDKUserMessage>): Promise<void>;
   close(): void;
+}
+
+/** Asks `startSession()` to continue the running session in a new one. */
+export interface Rollover {
+  /** Steer the handoff the running session writes, as for `compact()`. */
+  instructions?: string;
+}
+
+export interface StartSessionOptions {
+  /**
+   * Hand the running conversation off to the new session: the running
+   * session writes a handoff and ends, and the new one starts from it. The
+   * daemon refuses it when no session runs, it is not idle, or background
+   * jobs run. Since ante 0.4.0.
+   */
+  rollover?: Rollover;
+}
+
+/**
+ * Per-resume overrides for `ResumeSession`. Absent fields use the daemon's
+ * current settings. Since ante 0.4.0 except `unattended`.
+ */
+export interface ResumeSessionOptions {
+  unattended?: boolean;
+  /** Exact toolset; an empty array disables all tools. */
+  tools?: string[];
+  includeTools?: string[];
+  excludeTools?: string[];
+  credential?: string;
+  permissionMode?: PermissionMode;
 }

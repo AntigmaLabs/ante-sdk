@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.5.0
+
+Aligned with ante 0.4.0's `protocol-shape` (`ante-protocol-shape` 0.4.0 on crates.io) and verified against a live `ante serve --stdio` 0.4.0. Requires ante 0.4.0 or later.
+
+- **Breaking:** remove `registerLocalProvider()`/`restoreLocalProvider()` from `AnteClient` and `Query`; ante 0.4.0 dropped `Op::RegisterLocalProvider`/`RestoreLocalProvider` and rejects them.
+- **Breaking:** remove the `info_block` message and the `InfoBlock` type; ante 0.4.0 dropped `InfoBlockStart`/`InfoBlockAppend` in favour of `Notice` details.
+- **Fix:** `Info` and `Error` now carry a `Notice` object (`kind?`, `headline`, `details`). Info diagnostics previously read as the literal text `"Info"` and errors as raw JSON; both now format the headline and details, and expose the structured `notice`. Export `Notice`, `extractNotice`, and `formatNotice`.
+- **Fix:** a daemon `Error` ends only the work it answers — a pending start/resume or the active input — instead of every error failing the turn. Other errors (a refused rewind, a failed MCP server) emit the new `error` message. `result/error` from an `Error` event carries the notice `kind` as `errorKind`.
+- `resumeSession(id, options)` accepts `tools`, `includeTools`, `excludeTools`, `credential`, and `permissionMode`; `query()` forwards its tool filters, credential, and an explicit permission mode on resume.
+- `Options.credential` pins a credential on `StartSession`; `startSession({ rollover })` asks for a rollover, and `system/init` reports `rolledFrom`.
+- `ProtocolModelSpec` drops `top_p`/`top_k` and adds `compact_at`.
+
 ## 0.4.2
 
 Aligned with ante 0.3.0's `protocol-shape` (`ante-protocol-shape` 0.3.0 on crates.io) and verified against a live `ante serve --stdio` 0.3.0.

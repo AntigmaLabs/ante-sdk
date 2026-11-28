@@ -13,11 +13,12 @@ import type {
   ApprovalRequest,
   GoalCommand,
   Options,
-  ProtocolModelSpec,
   QuestionReply,
   QuestionRequest,
+  ResumeSessionOptions,
   SDKMessage,
   SessionUpdate,
+  StartSessionOptions,
 } from "../types.js";
 import {
   buildProcessLaneFromToolPayload,
@@ -25,8 +26,8 @@ import {
   extractContextBreakdown,
   extractErrorMessage,
   extractExtensionRefreshed,
-  extractInfoBlock,
   extractInfoMessage,
+  extractNotice,
   extractSessionModelSpec,
   extractSessionProviderSpec,
   extractShellOutput,
@@ -39,7 +40,9 @@ import {
   extractTurnErrorKind,
   extractSessionTitle,
   extractSessionForkedFrom,
+  extractSessionRolledFrom,
   extractUsage,
+  formatNotice,
   getVariant,
 } from "../protocol/events.js";
 import {
@@ -58,8 +61,8 @@ const assertUnsignedInteger = (value: number, maximum: number, field: string): v
 
 export interface AnteClient {
   connect(): Promise<void>;
-  startSession(): Promise<string>;
-  resumeSession(sessionId: string, options?: { unattended?: boolean }): Promise<string>;
+  startSession(options?: StartSessionOptions): Promise<string>;
+  resumeSession(sessionId: string, options?: ResumeSessionOptions): Promise<string>;
   updateSession(update: SessionUpdate): void;
   sendUserInput(prompt: string): string;
   sendShellInput(input: string): string;
@@ -68,8 +71,6 @@ export interface AnteClient {
   respondToApproval(approval: ApprovalRequest, decision: ApprovalDecision, message?: string): void;
   respondToQuestion(question: QuestionRequest, reply: QuestionReply): void;
   sendSlashCommand(name: string, args?: string): string;
-  registerLocalProvider(port: number, model?: ProtocolModelSpec): string;
-  restoreLocalProvider(): string;
   requestContextReport(): string;
   rewindSession(to: string): string;
   forkSession(at?: string): string;
@@ -165,12 +166,30 @@ export class AnteProtocolClient implements AnteClient {
     return this.pendingQuestions.get(`${turnId}:${toolUseId}`) ?? null;
   }
 
-  startSession(): Promise<string> {
-    return this.beginSession({ StartSession: buildStartSessionPayload(this.options) });
+  startSession(options: StartSessionOptions = {}): Promise<string> {
+    const payload = buildStartSessionPayload(this.options);
+    if (options.rollover) {
+      payload.rollover =
+        options.rollover.instructions === undefined ? {} : { instructions: options.rollover.instructions };
+    }
+    return this.beginSession({ StartSession: payload });
   }
 
-  resumeSession(sessionId: string, options?: { unattended?: boolean }): Promise<string> {
-    return this.beginSession({ ResumeSession: { session_id: sessionId, unattended: options?.unattended } }, sessionId);
+  resumeSession(sessionId: string, options: ResumeSessionOptions = {}): Promise<string> {
+    return this.beginSession(
+      {
+        ResumeSession: {
+          session_id: sessionId,
+          unattended: options.unattended,
+          tools: options.tools,
+          include_tools: options.includeTools,
+          exclude_tools: options.excludeTools && options.excludeTools.length > 0 ? options.excludeTools : undefined,
+          credential: options.credential?.trim() || undefined,
+          permission_mode: options.permissionMode ? permissionModeToAnte(options.permissionMode) : undefined,
+        },
+      },
+      sessionId,
+    );
   }
 
   private beginSession(operation: AnteOperation, sessionId?: string): Promise<string> {
@@ -259,15 +278,6 @@ export class AnteProtocolClient implements AnteClient {
 
   sendSlashCommand(name: string, args = ""): string {
     return this.sendOperation({ SlashCommand: { name, args } });
-  }
-
-  registerLocalProvider(port: number, model?: ProtocolModelSpec): string {
-    assertUnsignedInteger(port, 65_535, "port");
-    return this.sendOperation({ RegisterLocalProvider: { port, model } });
-  }
-
-  restoreLocalProvider(): string {
-    return this.sendOperation("RestoreLocalProvider");
   }
 
   requestContextReport(): string {
@@ -386,10 +396,10 @@ export class AnteProtocolClient implements AnteClient {
     ) {
       return;
     }
-    this.handleVariant(variant.name, variant.payload);
+    this.handleVariant(variant.name, variant.payload, envelope.parent ?? undefined);
   }
 
-  private handleVariant(name: string, payload: unknown): void {
+  private handleVariant(name: string, payload: unknown, parent?: string): void {
     switch (name) {
       case "SessionStart": {
         this.sessionId = extractSessionId(payload) ?? this.sessionId;
@@ -408,6 +418,7 @@ export class AnteProtocolClient implements AnteClient {
           permissionMode: this.options.permissionMode,
           title: extractSessionTitle(payload),
           forkedFrom: extractSessionForkedFrom(payload),
+          rolledFrom: extractSessionRolledFrom(payload),
         });
         return;
       }
@@ -428,6 +439,7 @@ export class AnteProtocolClient implements AnteClient {
           permissionMode: this.options.permissionMode,
           title: extractSessionTitle(payload),
           forkedFrom: extractSessionForkedFrom(payload),
+          rolledFrom: extractSessionRolledFrom(payload),
         });
         return;
       }
@@ -613,16 +625,6 @@ export class AnteProtocolClient implements AnteClient {
           });
           return;
       }
-      case "InfoBlockStart": {
-        const block = extractInfoBlock(payload, "start");
-        if (block) this.emit({ type: "info_block", phase: "start", block, session_id: this.sessionId ?? undefined });
-        return;
-      }
-      case "InfoBlockAppend": {
-        const block = extractInfoBlock(payload, "append");
-        if (block) this.emit({ type: "info_block", phase: "append", block, session_id: this.sessionId ?? undefined });
-        return;
-      }
       case "SessionRewound": {
         const to =
           payload && typeof payload === "object" && !Array.isArray(payload)
@@ -660,21 +662,36 @@ export class AnteProtocolClient implements AnteClient {
         return;
       }
       case "Info":
-      case "Goodbye":
+      case "Goodbye": {
+        const notice = name === "Info" ? extractNotice(payload) : null;
         this.emit({
           type: "system",
           subtype: "diagnostic",
           stream: "system",
-          text: extractInfoMessage(payload) ?? name,
+          text: (notice ? formatNotice(notice) : "") || extractInfoMessage(payload) || name,
+          ...(notice ? { notice } : {}),
           session_id: this.sessionId ?? undefined,
         });
         return;
+      }
       case "Error": {
-        const error = extractErrorMessage(payload);
+        const notice = extractNotice(payload);
+        const error = (notice ? formatNotice(notice) : "") || extractErrorMessage(payload);
+        if (!this.isTerminalError(parent)) {
+          this.emit({
+            type: "error",
+            error,
+            notice: notice ?? { headline: error, details: [] },
+            ...(parent ? { operationId: parent } : {}),
+            session_id: this.sessionId ?? undefined,
+          });
+          return;
+        }
         this.emit({
           type: "result",
           subtype: "error",
           error,
+          ...(notice?.kind ? { errorKind: notice.kind } : {}),
           session_id: this.sessionId ?? undefined,
         });
         this.rejectPendingSession(new Error(error));
@@ -799,6 +816,18 @@ export class AnteProtocolClient implements AnteClient {
     pending.reject(error);
   }
 
+  /**
+   * A daemon `Error` fails the work it answers: a pending session start or
+   * resume, or the active input. Errors that answer another op or none (a
+   * refused rewind, a failed MCP server) leave the session and turn running.
+   */
+  private isTerminalError(parent: string | undefined): boolean {
+    if (this.pendingSession) {
+      return parent === undefined || parent === this.startupOperationId;
+    }
+    return this.activeInputOpId !== null && parent === this.activeInputOpId;
+  }
+
   private isLifecycleVariant(name: string): boolean {
     // ExtensionRefreshed fires a second time in the background once MCP
     // warm-up completes (see docs.antigma.ai/reference/protocol-reference),
@@ -813,8 +842,6 @@ export class AnteProtocolClient implements AnteClient {
       name === "UserInput" ||
       name === "ShellOutput" ||
       name === "ToolUpdate" ||
-      name === "InfoBlockStart" ||
-      name === "InfoBlockAppend" ||
       name === "ContextReport" ||
       name === "SessionRewound" ||
       name === "SessionForked" ||

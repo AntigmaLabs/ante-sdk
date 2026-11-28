@@ -34,6 +34,8 @@ export const RESERVED_START_SESSION_KEYS = [
   "save_session",
   "unattended",
   "title",
+  "credential",
+  "rollover",
   // Legacy / wrong names the SDK used to send — keep them reserved so an
   // extras bag cannot reintroduce them under the old labels.
   "allowed_tools",
@@ -72,6 +74,7 @@ export interface ResolvedOptions {
   saveSession?: boolean;
   unattended?: boolean;
   title?: string;
+  credential?: string;
   pathToAnteExecutable: string;
   permissionMode: PermissionMode;
   provider: string;
@@ -174,6 +177,7 @@ export const resolveOptions = (options: Options = {}): ResolvedOptions => ({
   saveSession: options.saveSession,
   unattended: options.unattended,
   title: options.title,
+  credential: options.credential?.trim() || undefined,
   pathToAnteExecutable: options.pathToAnteExecutable ?? "ante",
   permissionMode: options.permissionMode ?? "default",
   provider: options.provider ?? "",
@@ -229,6 +233,7 @@ export const buildStartSessionPayload = (options: ResolvedOptions): StartSession
     save_session: options.saveSession,
     unattended: options.unattended,
     title: options.title,
+    credential: options.credential,
   };
 };
 
